@@ -1,0 +1,437 @@
+from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, SecretStr
+from typing import Optional, List
+from datetime import datetime, timedelta
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from passlib.hash import bcrypt
+from pymongo import MongoClient
+import secrets
+from pymongo.errors import ServerSelectionTimeoutError
+from PIL import Image
+import os
+import uuid
+import io
+from dotenv import load_dotenv
+import smtplib
+import ssl
+from email.message import EmailMessage
+
+load_dotenv()
+
+# Load and validate environment variables
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+if not JWT_SECRET_KEY:
+    # Generate a secure random key if not set
+    JWT_SECRET_KEY = secrets.token_urlsafe(64)
+    print("Warning: JWT_SECRET_KEY not set in .env, using generated key")
+
+app = FastAPI()
+
+# Security headers middleware
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+# Configure uploads directory with secure permissions
+UPLOADS_DIR = os.path.join(os.path.dirname(__file__), "uploads")
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+# Mount uploads directory for static file serving
+app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
+
+# CORS Configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# MongoDB Connection setup
+try:
+    import mongomock
+    client = mongomock.MongoClient()
+    db = client.get_database('roses_community')
+    print("Using in-memory mongomock for development")
+except ImportError:
+    try:
+        MONGO_URL = os.getenv("MONGO_URL", "mongodb://localhost:27017/roses_community")
+        client = MongoClient(MONGO_URL, serverSelectionTimeoutMS=5000)
+        client.admin.command('ping')
+        db = client.get_database()
+        print(f"Connected to MongoDB at {MONGO_URL}")
+    except Exception as e:
+        print(f"MongoDB connection error: {str(e)}")
+        raise
+
+memories_collection = db.memories
+admin_collection = db.admin_users
+reset_tokens_collection = db.reset_tokens
+
+# JWT Configuration
+if not JWT_SECRET_KEY:  # If not set earlier in the file
+    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production-roses-2024")
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 1440))
+
+# Use only pbkdf2_sha256 for password hashing
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+security = HTTPBearer()
+
+# Ensure collections are properly initialized with indexes
+admin_collection.create_index("username", unique=True)
+memories_collection.create_index("created_at")
+reset_tokens_collection.create_index("token", unique=True)
+reset_tokens_collection.create_index("username")
+
+# Create uploads directory
+UPLOADS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+# Mount static files
+app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
+
+# Models
+class AdminLogin(BaseModel):
+    username: str
+    password: str
+
+class AdminCreate(BaseModel):
+    username: str
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class MemoryCreate(BaseModel):
+    title: str
+    description: str
+    image_url: str
+    link: Optional[str] = ""
+
+class MemoryUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    image_url: Optional[str] = None
+    link: Optional[str] = None
+
+class Memory(BaseModel):
+    id: str = Field(alias="_id")
+    title: str
+    description: str
+    image_url: str
+    link: str
+    created_at: str
+
+    class Config:
+        populate_by_name = True
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    new_password: str
+
+# Helper Functions
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+    return encoded_jwt
+
+def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        token = credentials.credentials
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+        return username
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+
+def resize_image(image_file: bytes, max_width: int = 1200, max_height: int = 800) -> bytes:
+    """Resize image to fixed dimensions while maintaining aspect ratio"""
+    img = Image.open(io.BytesIO(image_file))
+    
+    # Convert RGBA to RGB if needed
+    if img.mode == 'RGBA':
+        img = img.convert('RGB')
+    
+    # Calculate aspect ratio
+    img.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
+    
+    # Save to bytes
+    output = io.BytesIO()
+    img.save(output, format='JPEG', quality=85, optimize=True)
+    output.seek(0)
+    return output.getvalue()
+
+
+# Email / Reset token configuration
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", 587))
+SMTP_USER = os.getenv("SMTP_USER")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+SMTP_FROM = os.getenv("SMTP_FROM", SMTP_USER)
+RESET_TOKEN_EXPIRE_MINUTES = int(os.getenv("RESET_TOKEN_EXPIRE_MINUTES", 60))
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+
+def send_reset_email(to_email: str, token: str):
+    if not SMTP_USER or not SMTP_PASSWORD:
+        print("SMTP not configured - skipping sending email")
+        return
+
+    reset_link = f"{FRONTEND_URL}/admin/reset?token={token}"
+    subject = "Roses - Password Reset"
+    body = f"You requested a password reset.\n\nClick the link below to reset your password (expires in {RESET_TOKEN_EXPIRE_MINUTES} minutes):\n\n{reset_link}\n\nIf you didn't request this, ignore this email."
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_FROM
+    msg["To"] = to_email
+    msg.set_content(body)
+
+    try:
+        context = ssl.create_default_context()
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            server.starttls(context=context)
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+        print(f"Reset email sent to {to_email}")
+    except Exception as e:
+        print(f"Failed to send reset email: {e}")
+
+# Initialize default admin user if not exists
+@app.on_event("startup")
+async def startup_event():
+    try:
+        # Load admin credentials from environment variables
+        admin_username = os.getenv("ADMIN_USERNAME", "cafie@my.id")
+        admin_password = os.getenv("ADMIN_PASSWORD", "#Roses2025")
+        
+        # Check if admin exists with the current username
+        existing_admin = admin_collection.find_one({"username": admin_username})
+        
+        if not existing_admin:
+            # Create new admin with secure password hash
+            default_admin = {
+                "_id": str(uuid.uuid4()),
+                "username": admin_username,
+                "password_hash": pwd_context.hash(admin_password),
+                "created_at": datetime.utcnow().isoformat(),
+                "last_modified": datetime.utcnow().isoformat()
+            }
+            admin_collection.insert_one(default_admin)
+            print(f"Default admin created: username={admin_username}")
+        else:
+            # Update password if it has changed
+            if not pwd_context.verify(admin_password, existing_admin["password_hash"]):
+                admin_collection.update_one(
+                    {"_id": existing_admin["_id"]},
+                    {"$set": {
+                        "password_hash": pwd_context.hash(admin_password),
+                        "last_modified": datetime.utcnow().isoformat()
+                    }}
+                )
+                print(f"Admin password updated for: {admin_username}")
+            else:
+                print(f"Admin user exists and password is current: {admin_username}")
+    except Exception as e:
+        print(f"Error during admin initialization: {str(e)}")
+        raise
+
+
+# Password reset endpoints
+@app.post("/api/auth/forgot")
+async def forgot_password(req: ForgotPasswordRequest):
+    try:
+        user = admin_collection.find_one({"username": req.email})
+        # Always return a generic message so we don't reveal whether the email exists
+        if not user:
+            # Still return success message
+            return {"message": "If the email exists, a reset link has been sent"}
+
+        token = secrets.token_urlsafe(32)
+        expires_at = (datetime.utcnow() + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES)).isoformat()
+
+        reset_doc = {
+            "_id": str(uuid.uuid4()),
+            "token": token,
+            "username": user["username"],
+            "expires_at": expires_at,
+            "created_at": datetime.utcnow().isoformat(),
+        }
+        reset_tokens_collection.insert_one(reset_doc)
+
+        # Send email (best-effort)
+        send_reset_email(user["username"], token)
+
+        return {"message": "If the email exists, a reset link has been sent"}
+    except Exception as e:
+        print(f"Error in forgot_password: {e}")
+        raise HTTPException(status_code=500, detail="Failed to process request")
+
+
+@app.post("/api/auth/reset")
+async def reset_password(req: ResetPasswordRequest):
+    try:
+        token_doc = reset_tokens_collection.find_one({"token": req.token})
+        if not token_doc:
+            raise HTTPException(status_code=400, detail="Invalid or expired token")
+
+        expires_at = datetime.fromisoformat(token_doc["expires_at"])
+        if datetime.utcnow() > expires_at:
+            reset_tokens_collection.delete_one({"_id": token_doc["_id"]})
+            raise HTTPException(status_code=400, detail="Invalid or expired token")
+
+        user = admin_collection.find_one({"username": token_doc["username"]})
+        if not user:
+            raise HTTPException(status_code=400, detail="Invalid token")
+
+        # Update password
+        admin_collection.update_one({"_id": user["_id"]}, {"$set": {"password_hash": pwd_context.hash(req.new_password), "last_modified": datetime.utcnow().isoformat()}})
+
+        # Remove any existing reset tokens for this user
+        reset_tokens_collection.delete_many({"username": user["username"]})
+
+        return {"message": "Password reset successful"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error in reset_password: {e}")
+        raise HTTPException(status_code=500, detail="Failed to reset password")
+
+# Routes
+@app.get("/api/health")
+async def health_check():
+    return {"status": "healthy", "service": "Roses Community API"}
+
+# Auth Routes
+@app.post("/api/auth/login", response_model=Token)
+async def login(admin: AdminLogin):
+    try:
+        print(f"Login attempt for username: {admin.username}")
+        user = admin_collection.find_one({"username": admin.username})
+        
+        if not user:
+            print(f"User not found: {admin.username}")
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
+        
+        password_verified = pwd_context.verify(admin.password, user["password_hash"])
+        print(f"Password verification result: {password_verified}")
+        
+        if not password_verified:
+            raise HTTPException(status_code=401, detail="Incorrect username or password")
+        
+        access_token = create_access_token(data={"sub": user["username"]})
+        print(f"Login successful for user: {admin.username}")
+        return {"access_token": access_token, "token_type": "bearer"}
+    except Exception as e:
+        print(f"Login error: {str(e)}")
+        raise
+
+@app.post("/api/auth/register")
+async def register_admin(admin: AdminCreate, current_user: str = Depends(verify_token)):
+    if admin_collection.find_one({"username": admin.username}):
+        raise HTTPException(status_code=400, detail="Username already exists")
+    
+    new_admin = {
+        "_id": str(uuid.uuid4()),
+        "username": admin.username,
+        "password_hash": pwd_context.hash(admin.password)
+    }
+    admin_collection.insert_one(new_admin)
+    return {"message": "Admin user created successfully"}
+
+# Image Upload Route
+@app.post("/api/upload")
+async def upload_image(file: UploadFile = File(...), current_user: str = Depends(verify_token)):
+    if not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="File must be an image")
+    
+    # Read and resize image
+    image_data = await file.read()
+    resized_image = resize_image(image_data)
+    
+    # Generate unique filename
+    file_extension = file.filename.split(".")[-1] if "." in file.filename else "jpg"
+    filename = f"{uuid.uuid4()}.{file_extension}"
+    file_path = os.path.join(UPLOADS_DIR, filename)
+    
+    # Save file
+    with open(file_path, "wb") as f:
+        f.write(resized_image)
+    
+    # Return the URL path that can be used to access the image
+    return {"image_url": f"/uploads/{filename}"}
+    
+    # Return URL
+    image_url = f"/uploads/{filename}"
+    return {"image_url": image_url, "filename": filename}
+
+# Memory Routes
+@app.get("/api/memories", response_model=List[Memory])
+async def get_memories():
+    memories = list(memories_collection.find().sort("created_at", -1))
+    return memories
+
+@app.get("/api/memories/{memory_id}", response_model=Memory)
+async def get_memory(memory_id: str):
+    memory = memories_collection.find_one({"_id": memory_id})
+    if not memory:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return memory
+
+@app.post("/api/memories", response_model=Memory, status_code=status.HTTP_201_CREATED)
+async def create_memory(memory: MemoryCreate, current_user: str = Depends(verify_token)):
+    new_memory = {
+        "_id": str(uuid.uuid4()),
+        "title": memory.title,
+        "description": memory.description,
+        "image_url": memory.image_url,
+        "link": memory.link or "",
+        "created_at": datetime.utcnow().isoformat()
+    }
+    memories_collection.insert_one(new_memory)
+    return new_memory
+
+@app.put("/api/memories/{memory_id}", response_model=Memory)
+async def update_memory(memory_id: str, memory: MemoryUpdate, current_user: str = Depends(verify_token)):
+    existing_memory = memories_collection.find_one({"_id": memory_id})
+    if not existing_memory:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    
+    update_data = {k: v for k, v in memory.dict().items() if v is not None}
+    if update_data:
+        memories_collection.update_one({"_id": memory_id}, {"$set": update_data})
+    
+    updated_memory = memories_collection.find_one({"_id": memory_id})
+    return updated_memory
+
+@app.delete("/api/memories/{memory_id}")
+async def delete_memory(memory_id: str, current_user: str = Depends(verify_token)):
+    result = memories_collection.delete_one({"_id": memory_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"message": "Memory deleted successfully"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8001)
